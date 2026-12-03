@@ -1,0 +1,9 @@
+Manifest.toml
+/docs/build/
+/docs/site/
+/docs/src/schemes.md
+*.jl.cov
+*.jl.*.cov
+*.jl.mem
+.DS_Store
+scripts/upstream_csv_scratch/

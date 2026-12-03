@@ -1,0 +1,745 @@
+# CountryCodes.jl — Implementation Plan
+
+A Julia port of [vincentarelbundock/countrycode](https://github.com/vincentarelbundock/countrycode) (R). This document is the authoritative specification; work through it phase by phase. Do not skip phases or reorder them without a written reason.
+
+---
+
+## 1. Project overview
+
+### Goal
+
+Provide a fast, idiomatic-Julia package for converting between country coding schemes (ISO, CoW, Polity, IMF, WB, V-Dem, Eurostat, etc.) and for standardizing country names across languages. Parity of *results* with the R `countrycode` package is a non-goal at the API level but a strict requirement at the data/behavior level: given the same dictionary and the same input, Julia must return the same answer as R.
+
+### Scope (in)
+
+- Cross-sectional conversion dictionary (`codelist` equivalent) covering all 40+ coding schemes shipped by the upstream R package.
+- Regex-based matching from country-name columns into codes (the "secret sauce" of countrycode).
+- Multilingual name standardization (`countryname` equivalent, CLDR-backed).
+- Custom dictionaries (e.g., `us_states`) and custom user-supplied matches.
+- Panel-data dictionary (`codelist_panel`) exposed as a raw table for left-joining.
+- DataFrames.jl integration via a weak dependency (package extension).
+
+### Scope (out, for v0.1)
+
+- Subnational codes (ISO 3166-2, NUTS, etc.).
+- Currency, language, or script codes — Countries.jl covers these.
+- A graphical UI or web shim.
+- Auto-updating the dictionary from upstream at runtime (developer script only).
+
+### Non-goals
+
+- Mirroring R's exact function signatures or argument names.
+- Supporting R-style `NA` semantics beyond `missing`.
+- String distance–based fuzzy matching beyond what `countryname`/`guess_field` require.
+
+---
+
+## 2. Locked design decisions
+
+These are final. Do not relitigate.
+
+| Decision | Choice | Rationale |
+|---|---|---|
+| Package name | `CountryCodes.jl` | Distinguishes from `Countries.jl` (ISO-only), describes the domain. |
+| License | **GPL-3.0** | Upstream R package is GPL-3; we redistribute its data. Include `LICENSE` verbatim from GNU. |
+| Julia compat | `julia = "1.10"` | LTS + modern package extensions. |
+| API style | Idiomatic Julia with `Pair`-based origin→destination | `countrycode(x, :iso3c => :cown)`. No R mimicry. |
+| Scheme identifiers | `Symbol` throughout, snake_case | R's `country.name.en` becomes `:country_name_en`. |
+| No-match sentinel | `missing` by default | Native Julia semantics. |
+| Data source | Vincent's CSVs, copied verbatim | Do not re-curate. Sync script lives in `scripts/`. |
+| Data storage | Plain-text `.tsv` tables shipped in `src/data/` (one line per column: name, element type, values, tab-separated; empty means missing) | Readable by any Julia version, no runtime parsing deps. The codelist is parsed at precompile time and lives in the package image. |
+| Runtime dependencies | **PrecompileTools**, **Tables** and the stdlib **Unicode** only (hard deps) | Minimum deps. See §4. |
+| DataFrames integration | Package extension (`ext/`) | Keeps core dep-free; loaded when user has DataFrames. |
+| Regex engine | `Base.Regex` (PCRE2) | Upstream uses PCRE; PCRE2 is compatible. |
+
+---
+
+## 3. Directory layout
+
+Create exactly this structure:
+
+```
+CountryCodes.jl/
+├── .github/
+│   └── workflows/
+│       ├── CI.yml
+│       ├── CompatHelper.yml
+│       └── TagBot.yml
+├── .gitignore
+├── LICENSE                         # GPL-3.0 verbatim
+├── README.md
+├── Project.toml
+├── docs/
+│   ├── Project.toml
+│   ├── make.jl
+│   └── src/
+│       ├── index.md
+│       ├── getting_started.md
+│       ├── api.md
+│       ├── schemes.md              # List of every coding scheme
+│       └── panel.md
+├── ext/
+│   └── CountryCodesDataFramesExt.jl
+├── scripts/
+│   ├── README.md
+│   ├── sync_upstream.R             # Pulls CSVs from R package
+│   ├── build_data.jl               # CSV → plain-text .tsv tables
+│   ├── generate_reference_fixtures.R  # Regression fixtures from R
+│   └── validate_regexes.jl         # Checks every regex compiles
+├── src/
+│   ├── CountryCodes.jl             # Main module, exports, _CACHE_LOCK (no __init__)
+│   ├── types.jl                    # Codelist, Scheme, etc.
+│   ├── data_loading.jl             # .tsv reader; codelist built at precompile time, panel on first use
+│   ├── convert.jl                  # countrycode(x, ::Pair)
+│   ├── standardize.jl              # standardize_name
+│   ├── guess.jl                    # guess_field
+│   ├── custom.jl                   # custom dictionaries
+│   ├── schemes.jl                  # list_schemes, is_valid_origin, codelist, codelist_panel, etc.
+│   ├── regex_match.jl              # Regex matching pipeline
+│   ├── tables.jl                   # add_country_codes, add_country_codes! (Tables.jl sources)
+│   ├── precompile.jl               # PrecompileTools workloads
+│   └── data/
+│       ├── codelist.tsv            # Generated by build_data.jl
+│       ├── codelist_panel.tsv
+│       ├── countryname_dict.tsv
+│       ├── custom/
+│       │   ├── us_states.tsv
+│       │   └── cctld.tsv           # if present upstream
+│       └── PROVENANCE.md           # Upstream commit hash + date
+└── test/
+    ├── runtests.jl
+    ├── Project.toml
+    ├── test_convert.jl
+    ├── test_standardize.jl
+    ├── test_guess.jl
+    ├── test_custom.jl
+    ├── test_panel.jl
+    ├── test_regex_parity.jl
+    ├── test_dataframes_ext.jl
+    ├── test_edge_cases.jl
+    └── fixtures/
+        ├── reference_pairs.csv     # From generate_reference_fixtures.R
+        └── tricky_inputs.csv
+```
+
+---
+
+## 4. Dependencies
+
+### Runtime (Project.toml `[deps]`)
+
+```toml
+[deps]
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+Tables = "bd369af6-aec1-5ad0-b16a-f7cc5008161c"
+Unicode = "4ec0a83e-493e-50e2-b9ac-8f72acf5a8f5"            # stdlib
+```
+
+That's it. Unicode is stdlib so no version pin needed. Serialization is no longer a dependency: the shipped tables are plain text, read by `_read_table` (§5.2).
+
+### Weak dependencies (Project.toml `[weakdeps]`)
+
+```toml
+[weakdeps]
+DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
+
+[extensions]
+CountryCodesDataFramesExt = "DataFrames"
+```
+
+### Developer/build-time (scripts/, not shipped)
+
+- `CSV.jl`, `DataFrames.jl` — used by `build_data.jl` to parse upstream CSVs and write them as `.tsv` tables.
+- R with `countrycode` installed — used by `sync_upstream.R` and `generate_reference_fixtures.R`.
+
+These do **not** appear in `Project.toml` because the shipped package never invokes them.
+
+### Test-time (test/Project.toml)
+
+```toml
+[deps]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
+```
+
+---
+
+## 5. Data pipeline
+
+The full pipeline: R upstream → CSV → plain-text `.tsv` → the codelist parsed at precompile time into the package image; the panel and the name dictionary read on first use.
+
+### 5.1 `scripts/sync_upstream.R`
+
+Installs `countrycode` and writes the internal data objects to CSV. Run manually when updating the dictionary.
+
+```r
+# scripts/sync_upstream.R
+# Usage: Rscript sync_upstream.R <output_dir>
+
+args <- commandArgs(trailingOnly = TRUE)
+out_dir <- if (length(args) >= 1) args[1] else "scripts/upstream_csv"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+if (!requireNamespace("countrycode", quietly = TRUE)) {
+  install.packages("countrycode", repos = "https://cloud.r-project.org")
+}
+library(countrycode)
+
+write.csv(codelist,          file.path(out_dir, "codelist.csv"),          row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(codelist_panel,    file.path(out_dir, "codelist_panel.csv"),    row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(countryname_dict,  file.path(out_dir, "countryname_dict.csv"),  row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(cldr_examples,     file.path(out_dir, "cldr_examples.csv"),     row.names = FALSE, fileEncoding = "UTF-8")
+
+# Custom dictionaries live in inst/dictionary/custom/ in the installed package
+custom_dir <- system.file("dictionary", "custom", package = "countrycode")
+if (nzchar(custom_dir)) {
+  file.copy(list.files(custom_dir, full.names = TRUE),
+            file.path(out_dir, basename(list.files(custom_dir))))
+}
+
+cat("Synced to", out_dir, "\n")
+cat("countrycode version:", as.character(packageVersion("countrycode")), "\n")
+```
+
+### 5.2 `scripts/build_data.jl`
+
+Parses the CSVs and writes plain-text `.tsv` tables into `src/data/`: `codelist.tsv`, `codelist_panel.tsv`, `countryname_dict.tsv`, and `custom/<name>.tsv` for every other CSV but `cldr_examples`. Run after `sync_upstream.R`:
+
+```sh
+julia --project=scripts scripts/build_data.jl [input_dir]
+```
+
+The tables are text so that the shipped data do not depend on the Julia version that built them (a `Serialization` file can be read only by the same or a newer Julia). The format, read by `_read_table` in `src/data_loading.jl`:
+
+```
+# comment line
+<column name> TAB <element type> TAB <value of row 1> TAB <value of row 2> ...
+```
+
+- One line per column, in the CSV's column order. R's dotted names become snake_case (`country.name.en.regex` → `country_name_en_regex`).
+- The element type is `String`, `Int64`, `Float64`, `Bool` or `Regex`, followed by `?` when the column has missing values, or `Missing` for a column with nothing else. A `_regex` column is always `Regex?`.
+- An empty value is `missing`. Only the empty string is missing in the CSV: `"NA"` is Namibia's `iso2c` and stays text. A value that is an empty string, or holds a tab or line break, stops the build.
+- A `Regex` column holds the pattern text. The build compiles every pattern to check it; the package compiles them case-insensitively when it reads the table (upstream calls `grepl(..., ignore.case = TRUE, perl = TRUE)`), once per distinct pattern.
+
+The codelist is read while the package precompiles (`const _CODELIST`, with `include_dependency` on `codelist.tsv`, so a rebuilt table recompiles the package) and lives in the package image. The panel is read on first use (`_panel()`, behind `_CACHE_LOCK`) and the name dictionary on first use (`_cldr_lookup()` in `src/standardize.jl`, behind `_CLDR_LOCK`).
+
+`scripts/Project.toml` should depend on `CSV`, `DataFrames`.
+
+### 5.3 Provenance tracking
+
+`src/data/PROVENANCE.md` records the upstream commit hash, the R package version, the sync date, and the name of the person who ran the sync. Update it every time `sync_upstream.R` is re-run.
+
+### 5.4 Regex validation
+
+`scripts/validate_regexes.jl` reads each `.tsv` under `src/data/`, compiles every pattern of every `Regex` column as the package does (case-insensitive), attempts `match(r, "test")` to flush compilation, and reports any that fail. Must pass before any commit that updates data.
+
+---
+
+## 6. API design
+
+### 6.1 Exports
+
+```julia
+export countrycode,
+       standardize_name,
+       guess_field,
+       list_schemes,
+       is_valid_origin,
+       is_valid_destination,
+       get_dictionary,
+       codelist,
+       codelist_panel
+```
+
+### 6.2 Core conversion
+
+```julia
+"""
+    countrycode(x, origin => destination; kwargs...)
+
+Convert `x` from `origin` coding scheme to `destination` coding scheme.
+Both are `Symbol`s referring to columns in the codelist.
+
+# Arguments
+- `x`: scalar or `AbstractVector` of values in the `origin` scheme.
+- `origin => destination`: a `Pair{Symbol,Symbol}` or `Pair{Symbol,Vector{Symbol}}`.
+  When destination is a vector, destinations are tried left-to-right to fill `missing`.
+
+# Keyword arguments
+- `nomatch = missing`: value to use when no match is found. Pass `:input` to
+  fall back to the original value.
+- `warn = true`: emit `@warn` for unmatched or ambiguously-matched inputs.
+- `custom_match = nothing`: `Dict` of overrides that win over the dictionary.
+- `custom_dict = nothing`: a `Codelist` (see `get_dictionary`) replacing the built-in.
+- `origin_regex = nothing`: force regex matching (`true`) or exact matching
+  (`false`). Default auto-detects: regex if the origin column name ends in
+  `_regex` or matches a known name column.
+
+# Returns
+Vector of the destination column's element type with `Union{...,Missing}`
+unless `nomatch` rules it out. Scalar input returns scalar output.
+
+# Examples
+```julia
+countrycode("USA", :iso3c => :cown)                    # -> 2
+countrycode(["USA", "DZA"], :iso3c => :cown)           # -> [2, 615]
+countrycode("Albania", :country_name_en => :iso3c)     # -> "ALB"
+countrycode(["United States", "Algeria"],
+            :country_name_en => :iso3c;
+            custom_match = Dict("Algeria" => "ALG"))   # -> ["USA", "ALG"]
+countrycode("Wakanda", :country_name_en => :iso3c;
+            nomatch = :input)                          # -> "Wakanda"
+```
+"""
+function countrycode end
+```
+
+Method table to implement:
+
+```julia
+countrycode(x::AbstractString,   p::Pair{Symbol,Symbol}; kwargs...)
+countrycode(x::Number,           p::Pair{Symbol,Symbol}; kwargs...)
+countrycode(x::AbstractVector,   p::Pair{Symbol,Symbol}; kwargs...)
+countrycode(x,                   p::Pair{Symbol,<:AbstractVector{Symbol}}; kwargs...)
+countrycode(x::Missing,          p::Pair;  kwargs...) = missing
+```
+
+Internal helpers (not exported):
+
+```julia
+_exact_lookup(origin::Symbol, destination::Symbol, dict) -> Dict
+_regex_lookup(origin::Symbol, destination::Symbol, dict) -> Function  # closure
+_is_regex_origin(origin::Symbol) -> Bool
+```
+
+The exact-lookup dict is cached per `(origin, destination)` pair inside the `Codelist` it describes (`lookups`, holding a `_Conversion` built by `_conversion` on first use), not in a module-level cache. Reads and writes of it go through `_CACHE_LOCK` (Julia 1.10 has thread-safe `Dict` reads but not writes).
+
+### 6.3 Name standardization
+
+```julia
+"""
+    standardize_name(x; destination = :country_name_en, nomatch = missing, warn = true)
+
+Convert possibly-misspelled or non-English country names to a standard form
+(by default, English short names). Two-pass:
+1. Exact match against the multilingual CLDR name dictionary.
+2. Regex match against the English-name regex column for remaining entries.
+
+# Examples
+```julia
+standardize_name("Deutschland")           # -> "Germany"
+standardize_name("Sverige"; destination=:iso3c)  # -> "SWE"
+standardize_name(["Afaganisitani", "Barbadas", "UK"])
+# -> ["Afghanistan", "Barbados", "United Kingdom"]
+```
+"""
+function standardize_name end
+```
+
+### 6.4 Field guessing
+
+```julia
+"""
+    guess_field(x; min_similarity = 0.9)
+
+Return the `Symbol` name of the coding scheme that most closely matches `x`.
+Pure string matching against dictionary columns; no distance-based fuzz in v0.1.
+
+Returns `nothing` if no column matches above threshold.
+
+# Examples
+```julia
+guess_field(["USA", "CAN", "MEX"])        # -> :iso3c
+guess_field([2, 20, 70])                  # -> :cown
+```
+"""
+function guess_field end
+```
+
+v0.1 implementation: for each dictionary column, compute `sum(x .∈ Ref(column)) / length(x)` and return the argmax. Skip string-distance algorithms; this is a deliberate dependency-minimization choice.
+
+### 6.5 Custom dictionaries
+
+```julia
+"""
+    get_dictionary(name::Symbol) -> Codelist
+
+Load a bundled custom dictionary. Available names: `:us_states` and any other
+dictionaries shipped with upstream `countrycode` at build time.
+
+# Examples
+```julia
+states = get_dictionary(:us_states)
+countrycode(["MO", "MN"], :state_abb => :state_name; custom_dict = states)
+# -> ["Missouri", "Minnesota"]
+```
+"""
+function get_dictionary end
+```
+
+### 6.6 Schema introspection
+
+```julia
+list_schemes() -> Vector{Symbol}                     # All columns in codelist
+list_schemes(:origin) -> Vector{Symbol}              # Columns valid as origin
+list_schemes(:destination) -> Vector{Symbol}         # All (everything is valid as destination)
+is_valid_origin(s::Symbol) -> Bool
+is_valid_destination(s::Symbol) -> Bool
+```
+
+Valid origins are columns with (a) no duplicates among non-missing values, or (b) a corresponding `_regex` column. `_build_codelist` (`src/data_loading.jl`) computes this when a table is read, so the codelist in the package image carries it. As in R, `countrycode` refuses an origin that is not valid with an `ArgumentError`.
+
+### 6.7 Raw data accessors
+
+```julia
+codelist() -> Codelist
+codelist_panel() -> NamedTuple  # raw column-oriented view
+```
+
+These return the underlying data for users who want to left-join panel data manually (the recommended approach for country-year CoW/Polity codes).
+
+---
+
+## 7. Internal types
+
+`src/types.jl`:
+
+```julia
+"""
+    Codelist
+
+Column-oriented dictionary of country codes. Columns are accessed by `Symbol`:
+
+    cl[:iso3c]           # Vector
+    propertynames(cl)    # all column symbols
+    cl.iso3c             # same as cl[:iso3c]
+"""
+struct Codelist
+    columns::Dict{Symbol, Vector}
+    valid_origins::Set{Symbol}
+    regex_columns::Set{Symbol}
+    # (origin, destination) => how to convert between them. Guarded by `_CACHE_LOCK`.
+    lookups::Dict{Tuple{Symbol, Symbol}, _Conversion}
+    # regex column => input text => indices of the rows whose pattern matches it.
+    # Guarded by `_CACHE_LOCK`.
+    name_matches::Dict{Symbol, Dict{String, Vector{Int}}}
+end
+
+# Built by hand with empty lookups, filled on first use.
+Codelist(columns, valid_origins, regex_columns) =
+    Codelist(columns, valid_origins, regex_columns,
+             Dict{Tuple{Symbol, Symbol}, _Conversion}(),
+             Dict{Symbol, Dict{String, Vector{Int}}}())
+
+Base.getindex(c::Codelist, s::Symbol) = c.columns[s]
+Base.haskey(c::Codelist, s::Symbol)   = haskey(c.columns, s)
+Base.propertynames(c::Codelist)       = Tuple(keys(c.columns))
+Base.getproperty(c::Codelist, s::Symbol) =
+    s in fieldnames(Codelist) ? getfield(c, s) : c.columns[s]
+Base.length(c::Codelist) = length(first(values(c.columns)))
+Base.show(io::IO, c::Codelist) =
+    print(io, "Codelist($(length(c.columns)) schemes, $(length(c)) rows)")
+```
+
+Module-level state:
+
+```julia
+const _CACHE_LOCK  = ReentrantLock()                          # src/CountryCodes.jl
+const _CODELIST    = _read_codelist(joinpath(_DATA_DIR, "codelist.tsv"))   # src/data_loading.jl, at precompile time
+const _PANEL       = Ref{Union{Nothing, NamedTuple}}(nothing)  # filled by `_panel()` on first use
+const _CLDR_LOOKUP = Ref{Union{Nothing, Dict{String, String}}}(nothing)   # src/standardize.jl, by `_cldr_lookup()`
+const _CLDR_LOCK   = ReentrantLock()
+```
+
+There is no `__init__`. The codelist lives in the package image, so loading the package reads no data file; the panel is read on first use behind `_CACHE_LOCK`, the name dictionary on first use behind `_CLDR_LOCK`. There is no global lookup cache either: each `Codelist`, built-in or custom, carries its own `lookups` and name-match memo (`name_matches`, which starts again past `_NAME_MATCH_LIMIT` inputs per regex column), so they are freed with it and can never be mistaken for another dictionary's.
+
+Never mutate `_CODELIST` or its columns. Always treat as frozen.
+
+---
+
+## 8. Implementation phases
+
+Work through these in order. Each phase has a definition of done. Do not advance to the next phase until the current one is green.
+
+### Phase 0 — Scaffolding
+
+**Tasks**
+
+1. `Pkg.generate("CountryCodes")`, then manually restructure to match §3.
+2. Write `LICENSE` (GPL-3.0 full text, use https://www.gnu.org/licenses/gpl-3.0.txt).
+3. Write initial `README.md` with a placeholder badge row and a quick-start that won't run yet.
+4. Set up `.github/workflows/CI.yml` running tests on Julia 1.10 and nightly, Linux/macOS/Windows.
+5. Add `.github/workflows/CompatHelper.yml` and `TagBot.yml` from PkgTemplates defaults.
+6. `Project.toml` with `name`, `uuid` (generate via `UUIDs.uuid4()`), `version = "0.0.1-DEV"`, `authors`, `julia = "1.10"`.
+7. Commit.
+
+**Done when**: `] instantiate` works in a clean checkout and CI passes with an empty test suite that runs `@test true`.
+
+### Phase 1 — Data sync and tables
+
+**Tasks**
+
+1. Write `scripts/sync_upstream.R`. Run it locally. Commit the produced CSVs to `scripts/upstream_csv/` (they are small).
+2. Write `scripts/build_data.jl` as specified in §5.2.
+3. Run `build_data.jl`. It should produce `src/data/codelist.tsv`, `codelist_panel.tsv`, `countryname_dict.tsv`, and `src/data/custom/*.tsv`.
+4. Write `src/data/PROVENANCE.md` with upstream commit hash (get via `git ls-remote https://github.com/vincentarelbundock/countrycode HEAD`) and R package version.
+5. Write `scripts/validate_regexes.jl`. Run it; it must report zero failures. If any regex fails to compile under PCRE2, record it in a `REGEX_COMPAT.md` and patch the specific patterns in `build_data.jl` with minimal changes.
+
+**Done when**: all `.tsv` files exist, `validate_regexes.jl` passes, and `PROVENANCE.md` is accurate.
+
+### Phase 2 — Data loading and types
+
+**Tasks**
+
+1. Implement `Codelist` in `src/types.jl` (§7).
+2. Implement `_read_table`, the `.tsv` reader, in `src/data_loading.jl`. Build the codelist from it at precompile time (`const _CODELIST`, with `include_dependency` on `codelist.tsv`); read the panel (`_panel()`) and the name dictionary (`_cldr_lookup()` in `src/standardize.jl`) on first use, behind `_CACHE_LOCK` and `_CLDR_LOCK`.
+3. Populate `Codelist.valid_origins` during load: a column is a valid origin iff `allunique(skipmissing(col))` OR it has a sibling `_regex` column.
+4. Populate `regex_columns` from any column whose name ends in `_regex`.
+5. Define no `__init__`: loading the package reads no data file.
+6. Implement `codelist()`, `list_schemes()`, `is_valid_origin`, `is_valid_destination`.
+
+**Done when**: `using CountryCodes; cl = codelist(); propertynames(cl)` returns all the expected columns, and load time (via `@time using CountryCodes`) is under 500ms on a warm cache.
+
+### Phase 3 — Exact conversion (the common path)
+
+**Tasks**
+
+1. Implement `countrycode(x, origin => destination)` for `x::AbstractString` and `x::Number`, going through a cached `Dict` lookup.
+2. Implement `countrycode(x::AbstractVector, ::Pair)` using unique-value processing: compute uniques, look each up once, scatter back. Use `Dictionaries.jl`? No — stdlib `Dict` is fine and we want zero deps. As built: `_unique_index` finds the distinct values once, with one hash lookup per row, the conversion runs on them, and `_scatter` copies the results to the rows by integer index; both passes run behind a function barrier on concretely typed vectors.
+3. Implement `custom_match` handling: apply after dictionary lookup so user overrides win. An input covered by `custom_match` is not reported as unmatched; every other unmatched input still is.
+4. Implement `nomatch` handling for `missing`, `:input`, and arbitrary scalar/vector values.
+5. Implement the `Pair{Symbol, Vector{Symbol}}` form: run the conversion for each destination in order, filling `missing` from subsequent results.
+6. Implement `warn` via `@warn` with a compact message listing unmatched values.
+
+**Done when**:
+```julia
+countrycode("USA", :iso3c => :cown) == 2
+countrycode(["USA", "DZA", "WHAT"], :iso3c => :cown) isa Vector  # [2, 615, missing]
+countrycode("Algeria", :country_name_en => :iso3c;
+            custom_match = Dict("Algeria" => "ALG")) == "ALG"
+```
+
+### Phase 4 — Regex matching path
+
+**Tasks**
+
+1. In `src/regex_match.jl`, implement a function that takes a vector of compiled `Regex`es and a vector of input strings and returns a vector of row indices (or `missing`, or `:ambiguous`).
+2. Critical optimization: iterate inputs in the outer loop, regexes in the inner; this is how upstream does it. Test all regexes against each unique input, collect matches. If 0 matches → `missing`; 1 match → that index; ≥2 → add to ambiguous list, emit warning, return `missing`.
+3. Auto-detection: `_is_regex_origin(:country_name_en)` returns `true` if the sibling column `:country_name_en_regex` exists. The regex column is the one actually used for matching; the non-regex column is the canonical display name.
+4. Process uniques only — the R package uses `factor`; we should build a `Dict{String, Union{Int,Missing}}` from uniques and scatter.
+5. As in R, names are trimmed of surrounding whitespace before matching. The rows each name matches are remembered in the dictionary's `name_matches` (`_name_matches`), so a name is scanned once per session.
+
+**Done when**:
+```julia
+countrycode("United States",       :country_name_en => :iso3c) == "USA"
+countrycode("U.S.A.",              :country_name_en => :iso3c) == "USA"
+countrycode("Congo-Brazzaville",   :country_name_en => :iso3c) == "COG"
+countrycode("Congo-Kinshasa",      :country_name_en => :iso3c) == "COD"
+countrycode("Korea, Rep.",         :country_name_en => :iso3c) == "KOR"
+countrycode("Korea, Dem. Rep.",    :country_name_en => :iso3c) == "PRK"
+```
+These must all pass on the first run after Phase 4, before any manual tuning. Failures indicate a regex porting bug in Phase 1.
+
+### Phase 5 — standardize_name
+
+**Tasks**
+
+1. Load `countryname_dict` which contains CLDR multilingual name variants paired with an English canonical form.
+2. Two-pass: first exact match (case-insensitive, after trimming) against the CLDR name column; remaining unmatched go through the regex path from Phase 4 targeting `:country_name_en_regex`.
+3. After standardization to English, optionally convert onwards via `countrycode` if `destination` is not `:country_name_en`.
+
+**Done when**:
+```julia
+standardize_name("Deutschland")                         == "Germany"
+standardize_name("Sverige"; destination = :iso3c)       == "SWE"
+standardize_name(["Afaganisitani", "Barbadas", "UK"])   == ["Afghanistan", "Barbados", "United Kingdom"]
+```
+
+### Phase 6 — Custom dictionaries and guess_field
+
+**Tasks**
+
+1. `get_dictionary(name::Symbol)` loads `src/data/custom/$(name).tsv` and returns a `Codelist`.
+2. `countrycode(...; custom_dict = cd)` must route through `cd` instead of the built-in. `cd` carries its own lookups and name-match memo, built on first use and freed with it, so no cache key is needed. A custom dictionary is matched literally (codes are not upper-cased or trimmed).
+3. `guess_field` as specified in §6.4: score each column by fraction-in-common with input uniques, return argmax above threshold.
+
+**Done when**:
+```julia
+cd = get_dictionary(:us_states)
+countrycode(["MO", "MN"], :state_abb => :state_name; custom_dict = cd) == ["Missouri", "Minnesota"]
+guess_field(["USA", "CAN", "MEX"]) == :iso3c
+```
+
+### Phase 7 — Panel data
+
+**Tasks**
+
+1. `codelist_panel()` returns the panel as a `NamedTuple` of `Vector`s. Do not convert to DataFrame here (that's the extension's job).
+2. Document in `docs/src/panel.md` the recommended left-join workflow, explicitly: "Do not use `countrycode()` for country-year data — left-join on `codelist_panel()` instead."
+
+**Done when**: `codelist_panel()` returns a `NamedTuple` with columns including at least `:country_name`, `:year`, `:cown`, `:p5c`, etc., and the panel document shows a working example using only `codelist_panel()` + Base Julia.
+
+### Phase 8 — DataFrames.jl extension
+
+**Tasks**
+
+1. `ext/CountryCodesDataFramesExt.jl`:
+   - Overload `DataFrames.DataFrame(::Codelist)` to turn a Codelist into a DataFrame.
+   - Overload `DataFrames.DataFrame(::typeof(codelist_panel))` via method on a sentinel.
+   - No new exports — just adapters.
+2. Test with `using DataFrames; DataFrame(codelist())`.
+
+**Done when**: the extension loads without errors when DataFrames is present, and `DataFrame(codelist())` produces the expected columns. `test/test_dataframes_ext.jl` covers this.
+
+### Phase 9 — Precompilation
+
+**Tasks**
+
+1. Use `PrecompileTools.@compile_workload` in `src/precompile.jl` to cover the top 5 hot paths: string→code exact lookup, vector→code lookup, regex-based name matching, `standardize_name`, `get_dictionary`. The lookups the workload builds inside the codelist stay in the image, but no loaded table does: the workload never reads the panel, and the name dictionary that `standardize_name` reads is dropped afterwards (`_CLDR_LOOKUP[] = nothing`), to be read on first use in a session.
+2. Measure `@time using CountryCodes` and `@time countrycode("USA", :iso3c => :cown)` before and after. First-call latency should drop by 3–10×.
+
+**Done when**: first-call `countrycode("USA", :iso3c => :cown)` after `using CountryCodes` takes under 5ms on a modern laptop.
+
+### Phase 10 — Tests
+
+**Tasks**
+
+1. Write `scripts/generate_reference_fixtures.R` that, for a curated list of ~500 inputs spanning all major coding schemes, computes R's `countrycode()` output and dumps a CSV of `(input, origin, destination, expected)` rows.
+2. `test/test_regex_parity.jl` reads this CSV, calls the Julia version, and asserts equality for every row. Any divergence is a bug.
+3. Per-module unit tests covering the examples in §6 plus adversarial edge cases: empty vectors, all-missing inputs, duplicated values, Unicode (Côte d'Ivoire, São Tomé, 한국, 日本).
+4. Property test: for every ISO3 code, round-tripping `:iso3c → :country_name_en → :iso3c` is identity.
+5. Ambiguity test: inputs known to match multiple regexes (e.g., "Virgin Islands" without qualifier) must return `missing` and emit the expected warning.
+
+**Done when**: `] test` passes on all three OSes, and `test_regex_parity.jl` shows 100% agreement with R.
+
+### Phase 11 — Docs and README
+
+**Tasks**
+
+1. Documenter.jl site with pages per §3 (`docs/src/`).
+2. `schemes.md` auto-generated at doc-build time: iterate `list_schemes()`, print a table with column name and a one-line description. Descriptions are hand-curated in a dict in `docs/make.jl`.
+3. README.md: badge row (CI, codecov, docs, SciML-style), 3–5 runnable examples, a comparison table vs Countries.jl, a "why GPL-3" note.
+4. A migration guide page for R users: "In R you wrote X; in Julia write Y."
+
+**Done when**: docs build cleanly, deploy to GitHub Pages via CI, and every code example in the docs is tested via `doctests = true`.
+
+### Phase 12 — Register
+
+**Tasks**
+
+1. Tag `v0.1.0` via TagBot-friendly release on GitHub.
+2. Submit to JuliaRegistries/General via a comment `@JuliaRegistrator register` on the release.
+3. Post an announcement on Julia Discourse under `announcements`.
+
+**Done when**: `Pkg.add("CountryCodes")` works from a clean Julia install.
+
+---
+
+## 9. Testing strategy details
+
+### 9.1 Reference fixtures
+
+The R-generated fixture CSV is the gold standard. Structure:
+
+```csv
+input,origin,destination,expected
+USA,iso3c,cown,2
+DZA,iso3c,cown,615
+Albania,country_name_en,iso3c,ALB
+...
+```
+
+Load in Julia:
+
+```julia
+using CSV, DataFrames
+fixtures = CSV.read("test/fixtures/reference_pairs.csv", DataFrame)
+@testset "R parity" begin
+    for row in eachrow(fixtures)
+        input = row.input
+        # Coerce numeric strings where origin is numeric
+        origin = Symbol(row.origin); dest = Symbol(row.destination)
+        got = countrycode(input, origin => dest; warn=false)
+        expected = row.expected
+        @test string(got) == string(expected) || (ismissing(got) && expected in ("", "NA"))
+    end
+end
+```
+
+Don't skip rows for convenience; every failure is a real bug.
+
+### 9.2 Edge-case matrix
+
+Must have dedicated tests for:
+
+- Empty vector: `countrycode(String[], :iso3c => :cown) == Int[]` (with `Union{Int,Missing}` eltype).
+- All-missing: `countrycode([missing, missing], :iso3c => :cown)` returns `[missing, missing]`.
+- Mixed case: `"usa"` and `"Usa"` should both match `"USA"` (the R package uppercases code-like inputs; replicate). As built, codes in the built-in dictionary are upper-cased and trimmed, except in columns whose names contain "country" or "unicode_symbol" (`_folds_case`).
+- Unicode: Côte d'Ivoire, São Tomé e Príncipe, 대한민국.
+- Known ambiguous regex cases: "Virgin Islands", "Guinea" (there are several), "Georgia" (country vs US state if custom_dict).
+- Numeric inputs: `countrycode(2, :cown => :iso3c) == "USA"`. As in R, a numeric scheme rejects strings: `countrycode("2", :cown => :iso3c)` throws an `ArgumentError`.
+
+### 9.3 Performance tests
+
+Not in CI but in a `benchmark/` directory with `BenchmarkTools`. Targets:
+
+- 10,000-element ISO3 → CoW conversion: < 1ms after warmup.
+- 10,000-element English-name → ISO3 conversion: < 50ms.
+
+These guard against regressions like accidentally rebuilding the lookup dict per call.
+
+---
+
+## 10. Coding conventions
+
+- **Formatting**: `JuliaFormatter.jl` with default `SciML` style. Add a `.JuliaFormatter.toml` with `style = "sciml"`.
+- **Docstrings**: every exported function has a docstring with signature, argument descriptions, return type, and at least one `jldoctest`-runnable example.
+- **Naming**: snake_case for functions, PascalCase for types, SCREAMING_SNAKE for constants. Module-private names start with `_`.
+- **No type piracy**: never extend `Base` methods on non-owned types except through the extension module.
+- **Error messages**: include the offending value. Bad: `error("invalid origin")`. Good: `error("Invalid origin :$origin. Use list_schemes(:origin) to see valid options.")`.
+- **Commits**: conventional commits (`feat:`, `fix:`, `docs:`, `test:`, `chore:`). Squash-merge PRs.
+
+---
+
+## 11. Risk register
+
+| Risk | Mitigation |
+|---|---|
+| A few upstream regexes use PCRE1-only syntax that PCRE2 rejects | Validate early (Phase 1), patch minimally, document each patch in `REGEX_COMPAT.md`. |
+| Shipped data readable only by the Julia that wrote them | Done: the tables are plain-text `.tsv`, read by a light hand-rolled parser (`_read_table`), so the package loads on 1.10 as on 1.12. |
+| Load time creeps above 1s | There is no `__init__`: the codelist is in the package image and the panel and name dictionary are read on first use. Profile with `@time_imports` if it creeps up again. |
+| Upstream dictionary updates introduce new columns we don't handle | The build script is column-agnostic (iterates `names(df)`); the only hardcoded column is the `_regex` suffix convention. |
+| Unicode bugs in case-folding (e.g., "İ" vs "I") | Use `Unicode.normalize(...; casefold=true)` rather than `lowercase` anywhere case-insensitivity is needed. |
+| GPL-3 scares users away | Clearly signal it in the README, link to FSF's compatibility page, recommend `Countries.jl` (MIT) for users who only need ISO codes. |
+
+---
+
+## 12. Instructions for Claude Code
+
+When implementing this plan:
+
+1. **Read this document end to end before writing any code.** Do not skim.
+2. Work through phases 0–12 in order. Do not open PRs spanning phases; one PR per phase.
+3. Before each phase, read the "Done when" criterion and write the tests that will prove it before writing the implementation. Commit the failing tests first, then the implementation, in two separate commits within the phase's PR.
+4. If you find a decision in §2 ("Locked design decisions") that seems wrong, stop and raise the issue in a comment. Do not silently deviate.
+5. Run `julia --project -e 'using Pkg; Pkg.test()'` before every commit. Run `scripts/validate_regexes.jl` after any change to `src/data/`.
+6. Ask for clarification when:
+   - An upstream regex fails to compile and a minimal fix is not obvious.
+   - A test fixture from R gives a result that seems wrong (do not "fix" it without checking upstream).
+   - You need access to credentials or to install R.
+7. Do **not** use web search to find alternative country-code datasets. The only authoritative source is the upstream `countrycode` R package.
+8. Do **not** add dependencies beyond those in §4 without a written justification.
+9. When in doubt, mirror upstream R behavior exactly. "Julia-idiomatic" applies to the API surface; semantics and results must match R.
+
+---
+
+## 13. Appendix: upstream repository landmarks
+
+- Main source file: [`R/countrycode.R`](https://github.com/vincentarelbundock/countrycode/blob/main/R/countrycode.R)
+- Main data script: [`data-raw/`](https://github.com/vincentarelbundock/countrycode/tree/main/data-raw) (if present)
+- Dictionary CSVs: [`dictionary/`](https://github.com/vincentarelbundock/countrycode/tree/main/dictionary)
+- Custom dicts: [`inst/dictionary/custom/`](https://github.com/vincentarelbundock/countrycode/tree/main/inst)
+- Test suite: [`tests/testthat/`](https://github.com/vincentarelbundock/countrycode/tree/main/tests/testthat) — mine for tricky cases
+- JOSS paper: [10.21105/joss.00848](https://doi.org/10.21105/joss.00848) — cite in README and docs
+
+End of plan.

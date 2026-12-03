@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">CountryCodes.jl</title>
+  <desc id="desc">Five country names, drawn as words of different lengths on the left, are linked to three-letter codes on the right, each country in one of Julia's colours. The two blue names are two spellings of the same country and meet at one code, as the package's regular expressions match a name however it is written. The links cross because the codes are listed in a different order from the names.</desc>
+
+  <!-- Country names as written in the data: one name per row, one bar per word. -->
+  <rect x="37" y="58" width="158" height="44" rx="22" fill="#4063D8"/>
+  <g fill="#CB3C33">
+    <rect x="37" y="146" width="64" height="44" rx="22"/><rect x="113" y="146" width="98" height="44" rx="22"/>
+  </g>
+  <!-- A second spelling of the blue country: an abbreviation of three short words. -->
+  <g fill="#4063D8">
+    <rect x="37" y="234" width="52" height="44" rx="22"/><rect x="101" y="234" width="44" height="44" rx="22"/><rect x="157" y="234" width="60" height="44" rx="22"/>
+  </g>
+  <rect x="37" y="322" width="124" height="44" rx="22" fill="#389826"/>
+  <g fill="#9558B2">
+    <rect x="37" y="410" width="96" height="44" rx="22"/><rect x="145" y="410" width="56" height="44" rx="22"/>
+  </g>
+
+  <!-- Matches: each name to its country's code. -->
+  <g fill="none" stroke-width="12" stroke-linecap="round">
+    <path d="M209 80C285 80 265 212 341 212" stroke="#4063D8"/>
+    <path d="M231 256C296 256 276 212 341 212" stroke="#4063D8"/>
+    <path d="M225 168C293 168 273 124 341 124" stroke="#CB3C33"/>
+    <path d="M175 344C268 344 248 388 341 388" stroke="#389826"/>
+    <path d="M215 432C288 432 268 300 341 300" stroke="#9558B2"/>
+  </g>
+
+  <!-- Codes: three letters each, as ISO 3166-1 alpha-3. -->
+  <g fill="#CB3C33">
+    <rect x="355" y="102" width="36" height="44" rx="9"/><rect x="397" y="102" width="36" height="44" rx="9"/><rect x="439" y="102" width="36" height="44" rx="9"/>
+  </g>
+  <g fill="#4063D8">
+    <rect x="355" y="190" width="36" height="44" rx="9"/><rect x="397" y="190" width="36" height="44" rx="9"/><rect x="439" y="190" width="36" height="44" rx="9"/>
+  </g>
+  <g fill="#9558B2">
+    <rect x="355" y="278" width="36" height="44" rx="9"/><rect x="397" y="278" width="36" height="44" rx="9"/><rect x="439" y="278" width="36" height="44" rx="9"/>
+  </g>
+  <g fill="#389826">
+    <rect x="355" y="366" width="36" height="44" rx="9"/><rect x="397" y="366" width="36" height="44" rx="9"/><rect x="439" y="366" width="36" height="44" rx="9"/>
+  </g>
+</svg>
